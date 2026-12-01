@@ -1,7 +1,7 @@
 ﻿{
-    "updated_utc":  "2026-11-30T08:19:25.1091859Z",
+    "updated_utc":  "2026-11-30T08:10:21.9096367Z",
     "build":  "20261130.2",
-    "release_notes":  "ParcellaryDB v32.1.0-NET (Build 20261130.2) live release.",
+    "release_notes":  "v32.1.0-NET: 1:1 coords, C-ROAD-ASSM open-ROW stitching, associative ANSI31 hatches on AffectedLot-Clip, PLDISPROAD, PLDISPAFF LotNumber-only, phantom remaining area QC, and GitHub Releases one-click updater.",
     "version":  "32.1.0-NET",
     "dll_download_url":  "https://github.com/lokibalder12/PARCELLARYDB_RELEASES/releases/latest/download/ParcellaryDB.Net.dll",
     "engine_download_url":  "https://github.com/lokibalder12/PARCELLARYDB_RELEASES/releases/latest/download/parcellary_engine.py",
@@ -9,3 +9,6 @@
     "min_affected_area_sqm":  0.1,
     "dll_sha256":  "c4c3063ac56744615104a8997caa9e9b3db251bf08c55760e2cbfaffc70953a2"
 }
+
+
+
