@@ -976,13 +976,13 @@ def analyze_diagnostics(
     affected_rows: List[Dict[str, Any]],
     threshold_sqm: float = 0.10,
 ) -> Dict[str, Any]:
-    """Check phantom affected areas (rounding drift or sub-threshold rounded area), overlaps, and remarks."""
+    """Check phantom affected areas, true interior overlaps (ignoring shared corners/edges), and remarks."""
     phantom: List[Dict[str, Any]] = []
     remarks_list: List[Dict[str, Any]] = []
     overlaps: List[Dict[str, Any]] = []
-    polys: List[Tuple[str, Any]] = []
+    polys: List[Tuple[int, str, Any]] = []
 
-    for r in affected_rows:
+    for idx, r in enumerate(affected_rows):
         lot_label = f"{r.get('LotNumber', '')} ({r.get('SurveyPlan', '')})".strip()
         tot_true = float(r.get("LotArea", 0.0) or 0.0)
         aff_true = float(r.get("AffectedArea", 0.0) or 0.0)
@@ -1009,22 +1009,37 @@ def analyze_diagnostics(
 
         ring = r.get("Ring") or []
         if len(ring) >= 3:
-            p = make_valid(Polygon(ring))
+            p = make_valid(Polygon(ring)).buffer(0)
             if not p.is_empty and p.area > 1e-4:
-                polys.append((lot_label, p))
+                polys.append((idx, lot_label, p))
 
+    overlap_tol = max(1e-2, float(threshold_sqm or 0.10))
     for i in range(len(polys)):
+        idx1, n1, p1 = polys[i]
+        minx1, miny1, maxx1, maxy1 = p1.bounds
         for j in range(i + 1, len(polys)):
-            n1, p1 = polys[i]
-            n2, p2 = polys[j]
-            if p1.intersects(p2):
-                ov = p1.intersection(p2)
-                if not ov.is_empty and ov.area > 1e-3:
-                    overlaps.append({
-                        "lot_a": n1,
-                        "lot_b": n2,
-                        "overlap_sqm": round(ov.area, 3),
-                    })
+            idx2, n2, p2 = polys[j]
+            minx2, miny2, maxx2, maxy2 = p2.bounds
+            if maxx1 < minx2 or maxx2 < minx1 or maxy1 < miny2 or maxy2 < miny1:
+                continue
+            # Ignore polygons that only touch at shared corners/vertices or collinear boundary edges
+            if p1.touches(p2) or not p1.intersects(p2):
+                continue
+            ov = p1.intersection(p2)
+            ov_area = float(getattr(ov, "area", 0.0) or 0.0)
+            if not ov.is_empty and ov_area >= overlap_tol:
+                overlaps.append({
+                    "lot_a": n1,
+                    "lot_b": n2,
+                    "overlap_sqm": round(ov_area, 3),
+                })
+                for k_idx, partner in ((idx1, n2), (idx2, n1)):
+                    row_ref = affected_rows[k_idx]
+                    row_ref["Highlight"] = True
+                    row_ref["Remarks"] = _merge_qc_remarks(
+                        row_ref.get("Remarks") or "",
+                        f"OVERLAP WITH {partner} ({ov_area:.2f} sq.m.)",
+                    )
 
     return {
         "threshold_sqm": threshold_sqm,
@@ -1035,7 +1050,6 @@ def analyze_diagnostics(
         "remarks_count": len(remarks_list),
         "remarks_lots": remarks_list,
     }
-
 
 def cli_main() -> None:
     if len(sys.argv) < 2:
