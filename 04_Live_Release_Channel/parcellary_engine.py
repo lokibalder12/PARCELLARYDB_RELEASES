@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """parcellary_engine.py - Spatial, lookup, sorting, sync & lot-parcel migration engine for ParcellaryDB."""
 import csv
 import json
@@ -1046,6 +1046,7 @@ def analyze_diagnostics(
                 polys.append((idx, lot_label, p))
 
     overlap_tol = max(1e-2, float(threshold_sqm or 0.10))
+    island_min_area = min(1e-4, overlap_tol)
     involved_indices = set()
     for i in range(len(polys)):
         idx1, n1, p1 = polys[i]
@@ -1055,12 +1056,14 @@ def analyze_diagnostics(
             minx2, miny2, maxx2, maxy2 = p2.bounds
             if maxx1 < minx2 or maxx2 < minx1 or maxy1 < miny2 or maxy2 < miny1:
                 continue
-            # Ignore polygons that only touch at shared corners/vertices or collinear boundary edges
-            if p1.touches(p2) or not p1.intersects(p2):
+            if not p1.intersects(p2):
                 continue
-            ov = p1.intersection(p2)
+            try:
+                ov = p1.intersection(p2)
+            except Exception:
+                ov = p1.buffer(0).intersection(p2.buffer(0))
             ov_area = float(getattr(ov, "area", 0.0) or 0.0)
-            if not ov.is_empty and ov_area >= overlap_tol:
+            if not ov.is_empty and ov_area >= island_min_area:
                 involved_indices.add(idx1)
                 involved_indices.add(idx2)
                 overlaps.append({
@@ -1187,3 +1190,4 @@ def cli_main() -> None:
 
 if __name__ == '__main__':
     cli_main()
+
