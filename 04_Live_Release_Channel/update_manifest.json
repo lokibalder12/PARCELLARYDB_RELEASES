@@ -1,5 +1,5 @@
 ﻿{
-    "updated_utc":  "2026-12-01T13:09:40Z",
+    "updated_utc":  "2026-12-02T01:34:37Z",
     "build":  "20261202.4",
     "release_notes":  "ParcellaryDB v32.1.0-NET (Build 20261202.4) release.",
     "version":  "32.1.0-NET",
@@ -7,5 +7,5 @@
     "engine_download_url":  "https://github.com/lokibalder12/PARCELLARYDB_RELEASES/releases/latest/download/parcellary_engine.py",
     "engine_sha256":  "5a7087fb12004d65040d558c0c7b8faba43a7ff22c0c394563f856f117d9fe00",
     "min_affected_area_sqm":  0.1,
-    "dll_sha256":  "8cf75d851ed8c0c995efd0a254de23dd2bbfde52cc243f7db4c89e532110175f"
+    "dll_sha256":  "964c8202c105c64cdc4e565589d0ed888f2a2f30c46a4ba907520b8a747c9953"
 }
