@@ -884,24 +884,56 @@ def write_parcellary_outputs(
     try:
         import pandas as pd
         diag = analyze_diagnostics(affected_rows)
-        remarks_rows = [
-            {
+        def _audit_row(r):
+            exact_tot = round(float(r.get('LotArea', 0.0) or 0.0), 4)
+            exact_aff = round(float(r.get('AffectedArea', 0.0) or 0.0), 4)
+            exact_rem = round(float(r.get('RemainingArea', 0.0) or 0.0), 4)
+            tot_r = int(r.get('TotRound', 0) or 0)
+            aff_r = int(r.get('AffRound', 0) or 0)
+            rem_r = int(r.get('RemRound', 0) or 0)
+            return {
                 'LOT NO.': r.get('LotNumber', ''),
                 'SURVEY NO.': r.get('SurveyPlan', ''),
                 'CLAIMANT': r.get('Claimant') or r.get('Owner', ''),
-                'TOTAL AREA (Sq.m.)': r.get('TotRound', 0),
-                'AFFECTED AREA (Sq.m.)': r.get('AffRound', 0),
-                'REMAINING AREA (Sq.m.)': r.get('RemRound', 0),
+                'EXACT LOT AREA (Sq.m.)': exact_tot,
+                'EXACT AFFECTED AREA (Sq.m.)': exact_aff,
+                'EXACT REMAINING AREA (Sq.m.)': exact_rem,
+                'ROUNDED TOTAL (Sq.m.)': tot_r,
+                'ROUNDED AFFECTED (Sq.m.)': aff_r,
+                'ROUNDED REMAINING (Sq.m.)': rem_r,
+                'PHANTOM DRIFT (Sq.m.)': round(abs(rem_r - exact_rem), 4),
                 'SYNC STATUS': r.get('SyncStatus', ''),
                 'REMARKS': r.get('Remarks', ''),
             }
+
+        all_audit_rows = [_audit_row(r) for r in affected_rows]
+        remarks_rows = [
+            _audit_row(r)
             for r in affected_rows
             if str(r.get('Remarks', '') or '').strip() or r.get('Highlight')
         ]
+        island_rows = [
+            {
+                'OVERLAP COUNT': isl.get('lot_count', 2),
+                'OVERLAPPING LOTS': '; '.join(isl.get('lots', [])),
+                'ISLAND AREA (Sq.m.)': isl.get('area_sqm', 0.0),
+                'CENTROID E': isl.get('centroid', [0.0, 0.0])[0],
+                'CENTROID N': isl.get('centroid', [0.0, 0.0])[1],
+            }
+            for isl in diag.get('overlap_islands', [])
+        ]
+        empty_audit = [{
+            'LOT NO.': '', 'SURVEY NO.': '', 'CLAIMANT': '',
+            'EXACT LOT AREA (Sq.m.)': '', 'EXACT AFFECTED AREA (Sq.m.)': '', 'EXACT REMAINING AREA (Sq.m.)': '',
+            'ROUNDED TOTAL (Sq.m.)': '', 'ROUNDED AFFECTED (Sq.m.)': '', 'ROUNDED REMAINING (Sq.m.)': '',
+            'PHANTOM DRIFT (Sq.m.)': '', 'SYNC STATUS': '', 'REMARKS': 'No records flagged.'
+        }]
         with pd.ExcelWriter(qc_xlsx_path, engine='openpyxl') as writer:
-            pd.DataFrame(remarks_rows or [{'LOT NO.': '', 'SURVEY NO.': '', 'CLAIMANT': '', 'TOTAL AREA (Sq.m.)': '', 'AFFECTED AREA (Sq.m.)': '', 'REMAINING AREA (Sq.m.)': '', 'SYNC STATUS': '', 'REMARKS': 'No remarks flagged.'}]).to_excel(writer, sheet_name='Remarks_Lots', index=False)
+            pd.DataFrame(all_audit_rows or empty_audit).to_excel(writer, sheet_name='All_Lots_Audit', index=False)
+            pd.DataFrame(remarks_rows or empty_audit).to_excel(writer, sheet_name='Remarks_Lots', index=False)
             pd.DataFrame(diag.get('phantom_affected') or [{'lot': 'None', 'true_total': '', 'true_affected': '', 'true_remaining': '', 'rounded': '', 'drift': ''}]).to_excel(writer, sheet_name='Phantom_Affected', index=False)
             pd.DataFrame(diag.get('overlapping_lots') or [{'lot_a': 'None', 'lot_b': '', 'overlap_sqm': ''}]).to_excel(writer, sheet_name='Overlapping_Lots', index=False)
+            pd.DataFrame(island_rows or [{'OVERLAP COUNT': 0, 'OVERLAPPING LOTS': 'None', 'ISLAND AREA (Sq.m.)': '', 'CENTROID E': '', 'CENTROID N': ''}]).to_excel(writer, sheet_name='Overlap_Islands', index=False)
     except Exception:
         qc_xlsx_path = ''
 
@@ -1014,6 +1046,7 @@ def analyze_diagnostics(
                 polys.append((idx, lot_label, p))
 
     overlap_tol = max(1e-2, float(threshold_sqm or 0.10))
+    involved_indices = set()
     for i in range(len(polys)):
         idx1, n1, p1 = polys[i]
         minx1, miny1, maxx1, maxy1 = p1.bounds
@@ -1028,6 +1061,8 @@ def analyze_diagnostics(
             ov = p1.intersection(p2)
             ov_area = float(getattr(ov, "area", 0.0) or 0.0)
             if not ov.is_empty and ov_area >= overlap_tol:
+                involved_indices.add(idx1)
+                involved_indices.add(idx2)
                 overlaps.append({
                     "lot_a": n1,
                     "lot_b": n2,
@@ -1041,12 +1076,39 @@ def analyze_diagnostics(
                         f"OVERLAP WITH {partner} ({ov_area:.2f} sq.m.)",
                     )
 
+    # Compute exact disjoint N-way overlap islands (2, 3, or more overlapping lots)
+    overlap_islands: List[Dict[str, Any]] = []
+    if involved_indices:
+        from shapely.ops import polygonize
+        involved_polys = [(idx, name, poly) for idx, name, poly in polys if idx in involved_indices]
+        boundaries = [p.boundary for _, _, p in involved_polys if not p.is_empty]
+        if boundaries:
+            noded = unary_union(boundaries)
+            for face in polygonize(noded):
+                if face.is_empty or face.area < overlap_tol:
+                    continue
+                rep = face.representative_point()
+                owners = [name for _, name, p in involved_polys if p.contains(rep)]
+                if len(owners) >= 2:
+                    ring = [[round(x, 4), round(y, 4)] for x, y in list(face.exterior.coords)[:-1]]
+                    if len(ring) >= 3:
+                        overlap_islands.append({
+                            "lot_count": len(owners),
+                            "lots": owners,
+                            "area_sqm": round(face.area, 3),
+                            "centroid": [round(rep.x, 4), round(rep.y, 4)],
+                            "ring": ring,
+                        })
+            overlap_islands.sort(key=lambda x: (-x["lot_count"], -x["area_sqm"]))
+
     return {
         "threshold_sqm": threshold_sqm,
         "phantom_count": len(phantom),
         "phantom_affected": phantom,
         "overlap_count": len(overlaps),
         "overlapping_lots": overlaps,
+        "overlap_island_count": len(overlap_islands),
+        "overlap_islands": overlap_islands,
         "remarks_count": len(remarks_list),
         "remarks_lots": remarks_list,
     }
@@ -1116,7 +1178,8 @@ def cli_main() -> None:
         sorted_aff = sort_records(res['affected'], sort_specs)
         sorted_unaff = sort_records(res['unaffected'], sort_specs)
         paths = write_parcellary_outputs(req['db_path'], sorted_aff, sorted_unaff, req.get('output_dir'), req.get('corridor_rings'), req.get('road_layer', 'C-ROAD-ASSM')) if req.get('write_outputs', True) else {}
-        payload = {'affected': sorted_aff, 'unaffected': sorted_unaff, 'outputs': paths}
+        diag_clip = analyze_diagnostics(sorted_aff, float(req.get('min_piece_area', 0.10)))
+        payload = {'affected': sorted_aff, 'unaffected': sorted_unaff, 'overlap_islands': diag_clip.get('overlap_islands', []), 'outputs': paths}
 
     with open(req['out_path'], 'w', encoding='utf-8') as f:
         json.dump(payload, f, indent=2)
