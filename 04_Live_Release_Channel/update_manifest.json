@@ -1,11 +1,11 @@
-﻿{
-    "updated_utc":  "2026-12-03T05:54:28Z",
-    "build":  "20261202.10",
-    "release_notes":  "ParcellaryDB v32.1.0-NET (Build 20261202.10) release.",
-    "version":  "32.1.0-NET",
-    "dll_download_url":  "https://github.com/lokibalder12/PARCELLARYDB_RELEASES/releases/latest/download/ParcellaryDB.Net.dll",
-    "engine_download_url":  "https://github.com/lokibalder12/PARCELLARYDB_RELEASES/releases/latest/download/parcellary_engine.py",
-    "engine_sha256":  "389d40e3ff4c74a2afdc2e745472f06a4b520fc45aff141d4911b981ccaf74d7",
-    "min_affected_area_sqm":  0.1,
-    "dll_sha256":  "75a49b8ce3f32e2a8fdf11da297e54091cadf6981d288be7d4f8a8b7e7b4d77b"
+{
+  "updated_utc": "2026-12-03T05:54:28Z",
+  "build": "20261202.10",
+  "release_notes": "ParcellaryDB v32.1.0-NET (Build 20261202.10) release.",
+  "version": "32.1.0-NET",
+  "dll_download_url": "https://github.com/lokibalder12/PARCELLARYDB_RELEASES/releases/latest/download/ParcellaryDB.Net.dll",
+  "engine_download_url": "https://github.com/lokibalder12/PARCELLARYDB_RELEASES/releases/latest/download/parcellary_engine.py",
+  "engine_sha256": "7cdc1dbd19a9a199da4e3baf3cbad1716a8178ccc69ca2ba10866a9fc3d066d7",
+  "min_affected_area_sqm": 0.1,
+  "dll_sha256": "75a49b8ce3f32e2a8fdf11da297e54091cadf6981d288be7d4f8a8b7e7b4d77b"
 }
