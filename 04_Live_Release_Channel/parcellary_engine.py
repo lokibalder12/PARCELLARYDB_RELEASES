@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """parcellary_engine.py - Spatial, lookup, sorting, sync & lot-parcel migration engine for ParcellaryDB."""
 import csv
 import json
@@ -20,6 +20,17 @@ ALPHANUM_FIELDS = {'LOTNUMBER', 'LOTNO', 'SURVEYPLAN', 'SURVEYNO', 'BLOCKNUMBER'
 def norm_header(s: str) -> str:
     return re.sub(r'[ _\-.]+', '', (s or '').lstrip('\ufeff').strip()).upper()
 
+
+
+def read_text_resilient(file_path: str) -> str:
+    """Read text across UTF-8 BOM, UTF-8, Windows-1252 (0xD1 / N-tilde), and Latin-1 safely."""
+    raw = open(file_path, 'rb').read()
+    for enc in ('utf-8-sig', 'utf-8', 'cp1252', 'latin-1'):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode('latin-1', errors='replace')
 
 def strip_lot_prefix(s: str) -> str:
     up = (s or '').strip().upper()
@@ -185,8 +196,18 @@ class LotDatabaseIndex:
         return min(pool, key=lambda r: math.hypot(r['Centroid'][0] - ref_xy[0], r['Centroid'][1] - ref_xy[1]))
 
 
+def _read_text_with_fallback(path: str) -> str:
+    for enc in ("utf-8-sig", "cp1252"):
+        try:
+            with open(path, "r", encoding=enc) as fh:
+                return fh.read()
+        except UnicodeDecodeError:
+            continue
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        return fh.read()
+
 def load_lot_parcel_db(db_path: str) -> List[Dict[str, Any]]:
-    with open(db_path, 'r', encoding='utf-8-sig') as f:
+    with open(db_path, 'r', encoding='cp1252', errors='replace') as f:
         lines = [ln.rstrip('\r\n') for ln in f if ln.strip()]
     if not lines:
         return []
@@ -350,6 +371,35 @@ def _extract_aff_loops_and_labels(
     return loops, labels, len(polys)
 
 
+
+def _safe_valid_polygon(pts: List[Tuple[float, float]]):
+    """Build a valid Polygon from coordinate points using make_valid and buffer(0) fallback."""
+    if not pts or len(pts) < 3:
+        return None
+    clean_pts = []
+    for p in pts:
+        try:
+            x, y = float(p[0]), float(p[1])
+        except Exception:
+            continue
+        if math.isfinite(x) and math.isfinite(y):
+            if not clean_pts or math.hypot(x - clean_pts[-1][0], y - clean_pts[-1][1]) > 1e-6:
+                clean_pts.append((x, y))
+    if len(clean_pts) < 3:
+        return None
+    try:
+        poly = Polygon(clean_pts)
+        if not poly.is_valid:
+            poly = make_valid(poly)
+        if poly is None or poly.is_empty:
+            poly = Polygon(clean_pts).buffer(0)
+        return poly if (poly is not None and not poly.is_empty and poly.area > 1e-5) else None
+    except Exception:
+        try:
+            poly = Polygon(clean_pts).buffer(0)
+            return poly if (poly is not None and not poly.is_empty and poly.area > 1e-5) else None
+        except Exception:
+            return None
 
 def build_corridor_union(corridor_rings: List[Any]) -> Tuple[Optional[Any], List[List[Tuple[float, float]]]]:
     """Build a valid corridor Polygon/MultiPolygon from closed rings OR open parallel ROW polylines.
@@ -846,7 +896,7 @@ def write_parcellary_outputs(
 
     csv_headers = [
         'LOT NO.', 'SURVEY NO.', 'CLAIMANT', 'TOTAL AREA (Sq.m.)',
-        'AFFECTED AREA (Sq.m.)', 'REMAINING AREA (Sq.m.)',
+        'AFFECTED AREA (Sq.m.)', 'REMAINING AREA (Sq.m.)', 'ROW SIDE', 'ROW SIDE',
         'BARANGAY', 'CITY/MUN.', 'PROVINCE', 'REMARKS'
     ]
     with open(csv_path, 'w', encoding='utf-8', newline='') as f:
@@ -860,6 +910,8 @@ def write_parcellary_outputs(
                 r.get('TotRound', 0),
                 r.get('AffRound', 0),
                 r.get('RemRound', 0),
+                r.get('RowSide', ''),
+                r.get('RowSide', ''),
                 r.get('Barangay', ''),
                 r.get('Municipality', ''),
                 r.get('Province', ''),
@@ -1003,6 +1055,83 @@ def summarize_lot_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 
+
+def _extract_alignment_chain(corridor_rings: Optional[List[Any]]) -> List[Tuple[float, float]]:
+    """Extract an ordered 2D alignment chain from corridor_rings for L/R/L-R side tagging."""
+    if not corridor_rings:
+        return []
+    best_chain: List[Tuple[float, float]] = []
+    for item in corridor_rings:
+        pts_raw = item.get('points') if isinstance(item, dict) else item
+        if not isinstance(pts_raw, list):
+            continue
+        chain: List[Tuple[float, float]] = []
+        for p in pts_raw:
+            if isinstance(p, (list, tuple)) and len(p) >= 2:
+                try:
+                    x, y = float(p[0]), float(p[1])
+                except Exception:
+                    continue
+                if math.isfinite(x) and math.isfinite(y):
+                    if not chain or math.hypot(x - chain[-1][0], y - chain[-1][1]) > 1e-5:
+                        chain.append((x, y))
+        if len(chain) > len(best_chain):
+            best_chain = chain
+    return best_chain
+
+
+def _point_side_lr(px: float, py: float, chain: List[Tuple[float, float]]) -> Optional[str]:
+    """Return 'L' or 'R' using 2D cross product against closest alignment segment tangent."""
+    if len(chain) < 2:
+        return None
+    best_d2 = float('inf')
+    best_lr: Optional[str] = None
+    for i in range(len(chain) - 1):
+        ax, ay = chain[i]
+        bx, by = chain[i + 1]
+        dx, dy = bx - ax, by - ay
+        seg_len2 = dx * dx + dy * dy
+        if seg_len2 <= 1e-12:
+            continue
+        t = ((px - ax) * dx + (py - ay) * dy) / seg_len2
+        t_clamped = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+        proj_x = ax + t_clamped * dx
+        proj_y = ay + t_clamped * dy
+        d2 = (px - proj_x) ** 2 + (py - proj_y) ** 2
+        if d2 < best_d2:
+            best_d2 = d2
+            cross = dx * (py - ay) - dy * (px - ax)
+            if abs(cross) > 1e-7:
+                best_lr = 'L' if cross > 0.0 else 'R'
+    return best_lr
+
+
+def tag_row_sides(affected_rows: List[Dict[str, Any]], corridor_rings: Optional[List[Any]]) -> None:
+    """Populate RowSide ('L', 'R', or 'L/R') on affected_rows from corridor alignment geometry."""
+    chain = _extract_alignment_chain(corridor_rings)
+    if len(chain) < 2:
+        return
+    for r in affected_rows:
+        sides = set()
+        aff_loops = r.get('AffLoops') or []
+        if isinstance(aff_loops, list) and aff_loops:
+            for lp in aff_loops:
+                poly = _safe_valid_polygon(lp) if isinstance(lp, list) else None
+                if poly is not None and not poly.is_empty:
+                    c = poly.centroid
+                    s = _point_side_lr(float(c.x), float(c.y), chain)
+                    if s:
+                        sides.add(s)
+        if not sides:
+            ring = r.get('Ring') or []
+            poly = _safe_valid_polygon(ring) if isinstance(ring, list) else None
+            if poly is not None and not poly.is_empty:
+                c = poly.centroid
+                s = _point_side_lr(float(c.x), float(c.y), chain)
+                if s:
+                    sides.add(s)
+        if sides:
+            r['RowSide'] = 'L/R' if len(sides) > 1 else next(iter(sides))
 
 def analyze_diagnostics(
     affected_rows: List[Dict[str, Any]],
