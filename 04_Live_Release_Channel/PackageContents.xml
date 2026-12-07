@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ApplicationPackage SchemaVersion="1.0" AutodeskProduct="AutoCAD" Name="ParcellaryDB" Description="ParcellaryDB Multi-Version Add-in" AppVersion="32.1.0">
+  <CompanyDetails Name="ParcellaryDB" />
+  <RuntimeRequirements OS="Win64" Platform="AutoCAD*" SeriesMin="R19.0" SeriesMax="R26.9" />
+
+  <!-- Tier 1: AutoCAD / Civil 3D 2025-2027+ (.NET 8) -->
+  <Components Description="AutoCAD and Civil 3D 2025-2027+ (.NET 8)">
+    <RuntimeRequirements OS="Win64" Platform="AutoCAD*" SeriesMin="R25.0" SeriesMax="R26.9" />
+    <ComponentEntry AppName="ParcellaryDB" Version="32.1.0" ModuleName="./Contents/net8/ParcellaryDB.Net.dll" AppDescription="ParcellaryDB .NET 8 Add-in" LoadOnAutoCADStartup="True" LoadOnCommandInvocation="True" />
+  </Components>
+
+  <!-- Tier 2: AutoCAD / Civil 3D 2021-2024 (.NET Framework 4.8) -->
+  <Components Description="AutoCAD and Civil 3D 2021-2024 (.NET Framework 4.8)">
+    <RuntimeRequirements OS="Win64" Platform="AutoCAD*" SeriesMin="R24.0" SeriesMax="R24.3" />
+    <ComponentEntry AppName="ParcellaryDB" Version="32.1.0" ModuleName="./Contents/net48/ParcellaryDB.Net.dll" AppDescription="ParcellaryDB .NET 4.8 Add-in" LoadOnAutoCADStartup="True" LoadOnCommandInvocation="True" />
+  </Components>
+
+  <!-- Tier 3: AutoCAD 2012-2020 AutoLISP Fallback -->
+  <Components Description="AutoCAD 2012-2020 Legacy AutoLISP Fallback">
+    <RuntimeRequirements OS="Win64|Win32" Platform="AutoCAD*" SeriesMin="R19.0" SeriesMax="R23.1" />
+    <ComponentEntry AppName="ParcellaryDB_Legacy" Version="32.1.0" ModuleName="./Contents/lisp/ParcellaryDB_Legacy.lsp" AppDescription="ParcellaryDB Legacy AutoLISP Fallback" LoadOnAutoCADStartup="True" />
+  </Components>
+</ApplicationPackage>

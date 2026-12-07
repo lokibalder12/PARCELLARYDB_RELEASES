@@ -229,7 +229,8 @@ def load_lot_parcel_db(db_path: str) -> List[Dict[str, Any]]:
         lot_no = col(parts, 'LotNumber', 'LotNo', 'Lot')
         blk_no = col(parts, 'BlockNumber', 'BlockNo', 'BlkNo')
         srv_no = col(parts, 'SurveyPlan', 'SurveyNo', 'Survey')
-        dedup_key = (strip_lot_prefix(lot_no), blk_no.upper(), srv_no.upper())
+        corr_id = col(parts, 'CorridorId', 'Corridor')
+        dedup_key = (strip_lot_prefix(lot_no), blk_no.upper(), srv_no.upper(), corr_id.upper())
         if dedup_key in seen:
             continue
 
@@ -303,13 +304,19 @@ def load_lot_parcel_db(db_path: str) -> List[Dict[str, Any]]:
             'Centroid': (round(c.x, 4), round(c.y, 4)),
         }
         if lot_area_s or aff_area_s or tot_rnd_s or col(parts, 'AffLoopsJson'):
+            tot_aff_s = col(parts, 'TotalAffectedArea')
             rec_obj.update({
+                'CorridorId': corr_id or 'Main',
                 'LotArea': _f(lot_area_s, round(poly.area, 3)),
                 'AffectedArea': _f(aff_area_s, 0.0),
+                'TotalAffectedArea': _f(tot_aff_s, _f(aff_area_s, 0.0)),
                 'RemainingArea': _f(rem_area_s, 0.0),
                 'TotRound': _i(tot_rnd_s, round_half_up(poly.area)),
                 'AffRound': _i(aff_rnd_s, 0),
                 'RemRound': _i(rem_rnd_s, 0),
+                'StartSta': col(parts, 'StartSta'),
+                'EndSta': col(parts, 'EndSta'),
+                'RowSide': col(parts, 'RowSide'),
                 'Remarks': col(parts, 'Remarks'),
                 'SyncStatus': col(parts, 'SyncStatus') or 'LOADED',
                 'Highlight': hi_s in ('TRUE', '1', 'YES'),
@@ -480,15 +487,69 @@ def build_corridor_union(corridor_rings: List[Any]) -> Tuple[Optional[Any], List
     return unary_union(closed_polys), angle_lines
 
 
+def _fmt_station_meters(val: float) -> str:
+    km = int(val // 1000)
+    rem = val - (km * 1000)
+    return f"{km}+{rem:06.2f}"
+
+
+def _build_alignment_line(alignment: Optional[Dict[str, Any]], corridor_id: str = ''):
+    if not isinstance(alignment, dict):
+        return None, 0.0
+    target_aln = alignment
+    alns = alignment.get('alignments')
+    if corridor_id and isinstance(alns, list):
+        cid_up = corridor_id.strip().upper()
+        for cand in alns:
+            if isinstance(cand, dict) and str(cand.get('alignment_id', '') or '').strip().upper() == cid_up:
+                target_aln = cand
+                break
+    raw_pts = target_aln.get('points')
+    alignment = target_aln
+    if not isinstance(raw_pts, (list, tuple)) or len(raw_pts) < 2:
+        return None, 0.0
+    clean_pts = []
+    for p in raw_pts:
+        if isinstance(p, (list, tuple)) and len(p) >= 2:
+            try:
+                x_val = float(p[0])
+                y_val = float(p[1])
+            except (TypeError, ValueError):
+                continue
+            if not clean_pts or (abs(x_val - clean_pts[-1][0]) > 1e-9 or abs(y_val - clean_pts[-1][1]) > 1e-9):
+                clean_pts.append((x_val, y_val))
+    if len(clean_pts) < 2:
+        return None, 0.0
+    try:
+        base_sta = float(alignment.get('base_station') or 0.0)
+    except (TypeError, ValueError):
+        base_sta = 0.0
+    try:
+        line = LineString(clean_pts)
+        if line is None or line.is_empty or line.length <= 1e-9:
+            return None, base_sta
+        return line, base_sta
+    except Exception:
+        return None, base_sta
+
+def _project_loop_station_span(loop_pts, align_line, base_sta: float) -> Tuple[float, float]:
+    dists = [base_sta + float(align_line.project(Point(float(p[0]), float(p[1])))) for p in loop_pts]
+    return min(dists), max(dists)
+
+
 def compute_corridor_intersections(
     records: List[Dict[str, Any]],
     corridor_rings: List[List[Tuple[float, float]]],
     min_piece_area: float = 0.10,
     whole_lot_rem_tol: float = 0.50,
+    alignment: Optional[Dict[str, Any]] = None,
+    candidate_buffer: float = 0.0,
 ) -> Dict[str, Any]:
+    align_line, align_base_sta = _build_alignment_line(alignment)
     corridor_union, angle_lines = build_corridor_union(corridor_rings)
     if corridor_union is None or corridor_union.is_empty:
         return {'affected': [], 'unaffected': records}
+    broad_corridor = corridor_union.buffer(candidate_buffer) if candidate_buffer and candidate_buffer > 1e-6 else None
     affected: List[Dict[str, Any]] = []
     unaffected: List[Dict[str, Any]] = []
 
@@ -498,8 +559,12 @@ def compute_corridor_intersections(
         inter = lot_poly.intersection(corridor_union)
         aff_area = inter.area if not inter.is_empty else 0.0
         if aff_area < min_piece_area:
-            unaffected.append(rec)
-            continue
+            if broad_corridor is not None and lot_poly.intersects(broad_corridor):
+                inter = lot_poly.intersection(broad_corridor)
+                aff_area = 0.0
+            else:
+                unaffected.append(rec)
+                continue
 
         aff_loops, island_labels, pc_cnt = _extract_aff_loops_and_labels(inter, angle_lines, min_piece_area)
         tot_round = round_half_up(tot_area)
@@ -508,8 +573,26 @@ def compute_corridor_intersections(
         remarks: List[str] = []
         highlight = False
 
-        if pc_cnt > 1:
-            remarks.append(f'MULTI-ISLAND ({pc_cnt} pcs)')
+        start_sta_str = ''
+        end_sta_str = ''
+        min_sta_m = None
+        max_sta_m = None
+        if align_line is not None and aff_loops:
+            spans = [_project_loop_station_span(lp, align_line, align_base_sta) for lp in aff_loops if len(lp) >= 3]
+            if spans:
+                spans_sorted = sorted(spans, key=lambda s: (s[0], s[1]))
+                min_sta_m = min(s[0] for s in spans_sorted)
+                max_sta_m = max(s[1] for s in spans_sorted)
+                start_sta_str = _fmt_station_meters(min_sta_m)
+                end_sta_str = _fmt_station_meters(max_sta_m)
+                if pc_cnt > 1:
+                    part_txts = [
+                        f'Part {idx} Sta {_fmt_station_meters(s0)}\u2013{_fmt_station_meters(s1)}'
+                        for idx, (s0, s1) in enumerate(spans_sorted, start=1)
+                    ]
+                    remarks.append(f'Multi-island ({pc_cnt} parts): ' + '; '.join(part_txts))
+        elif pc_cnt > 1:
+            remarks.append(f'Multi-island ({pc_cnt} parts)')
         if exact_rem < whole_lot_rem_tol:
             if aff_round != tot_round:
                 aff_round = tot_round
@@ -525,6 +608,7 @@ def compute_corridor_intersections(
 
         row = dict(rec)
         row.update({
+            'CorridorId': str(rec.get('CorridorId') or 'Main').strip() or 'Main',
             'LotArea': round(tot_area, 3),
             'AffectedArea': round(aff_area, 3),
             'RemainingArea': round(exact_rem, 3),
@@ -535,6 +619,10 @@ def compute_corridor_intersections(
             'IslandLabels': island_labels,
             'Highlight': highlight,
             'Remarks': '; '.join(remarks),
+            'StartSta': start_sta_str,
+            'EndSta': end_sta_str,
+            'StartStaMeters': round(min_sta_m, 3) if min_sta_m is not None else '',
+            'EndStaMeters': round(max_sta_m, 3) if max_sta_m is not None else '',
             'SyncStatus': 'SYNCED',
         })
         affected.append(row)
@@ -561,6 +649,148 @@ def _rings_shifted(ring_a: Any, ring_b: Any, tol: float = 1e-4) -> bool:
     return False
 
 
+def _parent_lot_identity_key(rec: Dict[str, Any]) -> Tuple[str, str, str, str]:
+    return (
+        strip_lot_prefix(rec.get('LotNumber', '')),
+        (rec.get('SurveyPlan', '') or '').strip().upper(),
+        (rec.get('BlockNumber', '') or '').strip().upper(),
+        (rec.get('LotParcelHandle', '') or '').strip().upper(),
+    )
+
+def _sync_multi_corridor_priority(
+    master_records: List[Dict[str, Any]],
+    existing_rows: List[Dict[str, Any]],
+    corridor_groups: List[Dict[str, Any]],
+    min_piece_area: float,
+    whole_lot_rem_tol: float,
+    road_shifted: bool,
+    alignment: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    sorted_grps = sorted(corridor_groups, key=lambda g: int(g.get('priority', g.get('Priority', 999)) or 999))
+    effective_slots = []
+    cum_union = None
+    for s_idx, grp in enumerate(sorted_grps, start=1):
+        cid = str(grp.get('corridor_id') or grp.get('CorridorId') or f'Corridor-{s_idx}').strip() or f'Corridor-{s_idx}'
+        raw_poly, grp_angles = build_corridor_union(grp.get('rings') or grp.get('corridor_rings') or [])
+        if raw_poly is None or raw_poly.is_empty:
+            continue
+        eff_poly = make_valid(raw_poly.difference(cum_union)) if cum_union is not None else raw_poly
+        cum_union = unary_union([cum_union, raw_poly]) if cum_union is not None else raw_poly
+        if eff_poly is not None and not eff_poly.is_empty and eff_poly.area >= 0.01:
+            aln_line, aln_base = _build_alignment_line(alignment, cid)
+            effective_slots.append((cid, s_idx, eff_poly, grp_angles, aln_line, aln_base))
+
+    idx = LotDatabaseIndex(master_records)
+    existing_by_lot_corr: Dict[Tuple[str, str, str, str, str], Dict[str, Any]] = {}
+    moved_lots_set = set()
+    retained_orphan: List[Dict[str, Any]] = []
+    for row in existing_rows:
+        cid = str(row.get('CorridorId') or 'Main').strip() or 'Main'
+        m = idx.lookup(row.get('LotNumber', ''), row.get('SurveyPlan', ''), row.get('BlockNumber', ''), row.get('LotParcelHandle', ''), row.get('ID', ''))
+        if not m:
+            orphan = dict(row)
+            orphan['CorridorId'] = cid
+            orphan['Remarks'] = _merge_qc_remarks(orphan.get('Remarks') or '')
+            orphan['SyncStatus'] = 'NOT_IN_LOTDB_RETAINED'
+            retained_orphan.append(orphan)
+            continue
+        lkey = _parent_lot_identity_key(m)
+        existing_by_lot_corr[(lkey[0], lkey[1], lkey[2], lkey[3], cid.upper())] = row
+        if _rings_shifted(row.get('Ring', []), m.get('Ring', []), tol=1e-4):
+            lot_clean = strip_lot_prefix(str(m.get('LotNumber', '') or ''))
+            srv = str(m.get('SurveyPlan', '') or '').strip()
+            moved_lots_set.add(f'Lot {lot_clean} ({srv})' if srv else f'Lot {lot_clean}')
+
+    synced: List[Dict[str, Any]] = list(retained_orphan)
+    eff_min = max(0.01, float(min_piece_area or 0.0))
+
+    for m in master_records:
+        lot_poly = make_valid(Polygon(m['Ring']))
+        tot_area = lot_poly.area
+        lkey = _parent_lot_identity_key(m)
+        hits = []
+        for cid, prio, eff_poly, grp_angles, aln_line, aln_base in effective_slots:
+            inter = lot_poly.intersection(eff_poly)
+            aff_area = inter.area if not inter.is_empty else 0.0
+            if aff_area >= eff_min:
+                hits.append((cid, prio, inter, aff_area, grp_angles, aln_line, aln_base))
+
+        if not hits:
+            for ex_k, ex_row in existing_by_lot_corr.items():
+                if ex_k[:4] == lkey:
+                    no_aff = dict(m)
+                    for mk in ('Claimant', 'Owner', 'Barangay', 'Municipality', 'Province', 'TctNo', 'TaxDecNo'):
+                        if not str(no_aff.get(mk, '') or '').strip() and str(ex_row.get(mk, '') or '').strip():
+                            no_aff[mk] = str(ex_row.get(mk, '')).strip()
+                    no_aff.update({
+                        'CorridorId': str(ex_row.get('CorridorId') or 'Main').strip() or 'Main',
+                        'LotArea': round(tot_area, 3), 'AffectedArea': 0.0, 'TotalAffectedArea': 0.0,
+                        'RemainingArea': round(tot_area, 3), 'TotRound': round_half_up(tot_area),
+                        'AffRound': 0, 'RemRound': round_half_up(tot_area), 'AffLoops': [], 'IslandLabels': [],
+                        'Highlight': False, 'Remarks': '', 'SyncStatus': 'NO_LONGER_AFFECTED',
+                    })
+                    synced.append(no_aff)
+            continue
+
+        comb_aff = sum(h[3] for h in hits)
+        true_rem = max(0.0, tot_area - comb_aff)
+        tot_r = round_half_up(tot_area)
+        aff_rs = [round_half_up(h[3]) for h in hits]
+        snapped = False
+        phantom = False
+        if true_rem < whole_lot_rem_tol:
+            if sum(aff_rs) != tot_r:
+                best_i = max(range(len(hits)), key=lambda ii: hits[ii][3])
+                aff_rs[best_i] = max(0, aff_rs[best_i] + (tot_r - sum(aff_rs)))
+                snapped = True
+            rem_r = 0
+        else:
+            rem_r = max(0, tot_r - sum(aff_rs))
+            if rem_r != round_half_up(true_rem):
+                phantom = True
+
+        mc_tag = f"MULTI-CORRIDOR ({' + '.join(h[0] for h in hits)}; Total Aff={comb_aff:.2f} sq.m.)" if len(hits) > 1 else ''
+        for h_i, (cid, prio, inter, aff_area, grp_angles, aln_line, aln_base) in enumerate(hits):
+            ex_k = (lkey[0], lkey[1], lkey[2], lkey[3], cid.upper())
+            ex_row = existing_by_lot_corr.get(ex_k)
+            updated = dict(m)
+            if ex_row is not None:
+                for mk in ('Claimant', 'Owner', 'Barangay', 'Municipality', 'Province', 'TctNo', 'TaxDecNo'):
+                    if not str(updated.get(mk, '') or '').strip() and str(ex_row.get(mk, '') or '').strip():
+                        updated[mk] = str(ex_row.get(mk, '')).strip()
+                lot_moved = _rings_shifted(ex_row.get('Ring', []), m.get('Ring', []), tol=1e-4)
+                tag = 'LOT_REPOSITIONED' if lot_moved else ('ROAD_SHIFTED' if road_shifted else 'SYNCED_FROM_LOTDB')
+            else:
+                tag = 'NEWLY_AFFECTED'
+            aff_loops, island_labels, pc_cnt = _extract_aff_loops_and_labels(inter, grp_angles, eff_min)
+            qc_notes = []
+            if mc_tag:
+                qc_notes.append(mc_tag)
+            if pc_cnt > 1:
+                qc_notes.append(f'MULTI-ISLAND ({pc_cnt} pcs)')
+            if snapped:
+                qc_notes.append(f'WHOLE LOT SNAP (Exact Rem={true_rem:.2f} sq.m.)')
+            if phantom:
+                qc_notes.append(f'PHANTOM REMAINING AREA (Exact={true_rem:.2f}, Table={rem_r})')
+            start_sta_str, end_sta_str = '', ''
+            if aln_line is not None and aff_loops:
+                spans = [_project_loop_station_span(lp, aln_line, aln_base) for lp in aff_loops if len(lp) >= 3]
+                if spans:
+                    start_sta_str = _fmt_station_meters(min(s[0] for s in spans))
+                    end_sta_str = _fmt_station_meters(max(s[1] for s in spans))
+            updated.update({
+                'CorridorId': cid, 'CorridorPriority': prio,
+                'LotArea': round(tot_area, 3), 'AffectedArea': round(aff_area, 3),
+                'TotalAffectedArea': round(comb_aff, 3), 'RemainingArea': round(true_rem, 3),
+                'TotRound': tot_r, 'AffRound': aff_rs[h_i], 'RemRound': rem_r,
+                'AffLoops': aff_loops, 'IslandLabels': island_labels,
+                'StartSta': start_sta_str, 'EndSta': end_sta_str,
+                'Highlight': snapped or phantom, 'Remarks': _merge_qc_remarks(*qc_notes), 'SyncStatus': tag,
+            })
+            synced.append(updated)
+
+    return {'records': synced, 'moved_lots': sorted(moved_lots_set), 'road_shifted': road_shifted}
+
 def sync_parcellary_db(
     master_records: List[Dict[str, Any]],
     existing_rows: List[Dict[str, Any]],
@@ -568,6 +798,8 @@ def sync_parcellary_db(
     min_piece_area: float = 0.10,
     whole_lot_rem_tol: float = 0.50,
     prev_corridor_rings: Optional[List[List[Tuple[float, float]]]] = None,
+    corridor_groups: Optional[List[Dict[str, Any]]] = None,
+    alignment: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     idx = LotDatabaseIndex(master_records)
     corridor_union, angle_lines = build_corridor_union(corridor_rings)
@@ -581,6 +813,12 @@ def sync_parcellary_db(
                 if _rings_shifted(r_old, r_new, tol=1e-4):
                     road_shifted = True
                     break
+
+    if isinstance(corridor_groups, list) and len(corridor_groups) > 0:
+        return _sync_multi_corridor_priority(
+            master_records, existing_rows, corridor_groups,
+            min_piece_area, whole_lot_rem_tol, road_shifted, alignment
+        )
 
     synced: List[Dict[str, Any]] = []
     moved_lots: List[str] = []
@@ -626,6 +864,12 @@ def sync_parcellary_db(
 
         updated = dict(m)
         tag = 'LOT_REPOSITIONED' if lot_moved else ('ROAD_SHIFTED' if road_shifted else 'SYNCED_FROM_LOTDB')
+        for _meta_k in ('Claimant', 'Owner', 'Barangay', 'Municipality', 'Province', 'TctNo', 'TaxDecNo'):
+            if not str(updated.get(_meta_k, '') or '').strip():
+                _old_v = str(row.get(_meta_k, '') or '').strip()
+                if _old_v:
+                    updated[_meta_k] = _old_v
+
         if aff_area < min_piece_area:
             rem_area = tot_area
             updated.update({
@@ -793,9 +1037,14 @@ def resolve_selected_lots(
 
         if chosen is not None:
             c_idx, c_rec = chosen[0], chosen[1]
-            if c_idx not in seen_idx:
-                seen_idx.add(c_idx)
-                matched_indices.append(c_idx)
+            chosen_parent = _parent_lot_identity_key(c_rec)
+            sibling_indices = [e[0] for e in polys if _parent_lot_identity_key(e[1]) == chosen_parent]
+            if c_idx not in sibling_indices:
+                sibling_indices.insert(0, c_idx)
+            for s_idx in sibling_indices:
+                if s_idx not in seen_idx:
+                    seen_idx.add(s_idx)
+                    matched_indices.append(s_idx)
             if tier_used in (2, 3):
                 c_lot = strip_lot_prefix(c_rec.get('LotNumber', ''))
                 c_srv = str(c_rec.get('SurveyPlan', '') or '').strip()
@@ -856,6 +1105,7 @@ def write_parcellary_outputs(
     output_dir: Optional[str] = None,
     corridor_rings: Optional[List[Any]] = None,
     road_layer: str = 'C-ROAD-ASSM',
+    corridors: Optional[List[Any]] = None,
 ) -> Dict[str, str]:
     base_dir = output_dir or (os.path.dirname(db_path) or '.')
     os.makedirs(base_dir, exist_ok=True)
@@ -867,9 +1117,10 @@ def write_parcellary_outputs(
     unaff_csv_path = f'{prefix}_UnaffectedLots.csv'
 
     db_headers = [
-        'ID', 'LotParcelHandle', 'LotNumber', 'BlockNumber', 'SurveyPlan', 'TctNo', 'TaxDecNo',
+        'ID', 'LotParcelHandle', 'CorridorId', 'LotNumber', 'BlockNumber', 'SurveyPlan', 'TctNo', 'TaxDecNo',
         'Claimant', 'Owner', 'Barangay', 'Municipality', 'Province', 'Island',
-        'LotArea', 'AffectedArea', 'RemainingArea', 'TotRound', 'AffRound', 'RemRound',
+        'LotArea', 'AffectedArea', 'TotalAffectedArea', 'RemainingArea', 'TotRound', 'AffRound', 'RemRound',
+        'StartSta', 'EndSta', 'RowSide',
         'Highlight', 'Remarks', 'SyncStatus', 'Coordinates', 'AffLoopsJson', 'IslandLabelsJson'
     ]
     with open(parcellary_db_path, 'w', encoding='utf-8', newline='') as f:
@@ -887,6 +1138,8 @@ def write_parcellary_outputs(
                     vals.append(aff_loops_json)
                 elif h == 'IslandLabelsJson':
                     vals.append(isl_lbls_json)
+                elif h == 'CorridorId':
+                    vals.append(str(r.get('CorridorId') or 'Main').replace('|', '/').strip())
                 elif h == 'Highlight':
                     vals.append('True' if r.get('Highlight') else 'False')
                 else:
@@ -895,22 +1148,44 @@ def write_parcellary_outputs(
             f.write('|'.join(vals) + '\n')
 
     csv_headers = [
-        'LOT NO.', 'SURVEY NO.', 'CLAIMANT', 'TOTAL AREA (Sq.m.)',
-        'AFFECTED AREA (Sq.m.)', 'REMAINING AREA (Sq.m.)', 'ROW SIDE', 'ROW SIDE',
+        'CORRIDOR', 'LOT NO.', 'SURVEY NO.', 'CLAIMANT', 'TOTAL AREA (Sq.m.)',
+        'AFFECTED AREA (Sq.m.)', 'REMAINING AREA (Sq.m.)', 'START STA.', 'END STA.', 'ROW SIDE',
         'BARANGAY', 'CITY/MUN.', 'PROVINCE', 'REMARKS'
     ]
+    table_affected_rows = [
+        r for r in affected_rows
+        if str(r.get('SyncStatus', '') or '').strip().upper() != 'NO_LONGER_AFFECTED'
+        and float(r.get('AffectedArea', 0.0) or 0.0) > 0.0
+        and int(r.get('AffRound', 0) or 0) > 0
+    ]
+    active_parent_keys = {_parent_lot_identity_key(r) for r in table_affected_rows}
+    seen_unaff_keys = {_parent_lot_identity_key(r) for r in unaffected_rows}
+    moved_to_unaff = []
+    for r in affected_rows:
+        is_inactive = (
+            str(r.get('SyncStatus', '') or '').strip().upper() == 'NO_LONGER_AFFECTED'
+            or float(r.get('AffectedArea', 0.0) or 0.0) <= 0.0
+            or int(r.get('AffRound', 0) or 0) <= 0
+        )
+        pk = _parent_lot_identity_key(r)
+        if is_inactive and pk not in active_parent_keys and pk not in seen_unaff_keys:
+            seen_unaff_keys.add(pk)
+            moved_to_unaff.append(r)
+
     with open(csv_path, 'w', encoding='utf-8', newline='') as f:
         w = csv.writer(f)
         w.writerow(csv_headers)
-        for r in affected_rows:
+        for r in table_affected_rows:
             w.writerow([
+                r.get('CorridorId') or 'Main',
                 r.get('LotNumber', ''),
                 r.get('SurveyPlan', ''),
                 r.get('Claimant') or r.get('Owner', ''),
                 r.get('TotRound', 0),
                 r.get('AffRound', 0),
                 r.get('RemRound', 0),
-                r.get('RowSide', ''),
+                r.get('StartSta', ''),
+                r.get('EndSta', ''),
                 r.get('RowSide', ''),
                 r.get('Barangay', ''),
                 r.get('Municipality', ''),
@@ -920,7 +1195,7 @@ def write_parcellary_outputs(
 
     with open(unaff_csv_path, 'w', encoding='utf-8', newline='') as f:
         w = csv.writer(f)
-        w.writerow(['ID', 'LOT NO.', 'SURVEY NO.', 'BARANGAY', 'CITY/MUN.', 'PROVINCE', 'LOT AREA (Sq.m.)'])
+        w.writerow(['ID', 'LOT NO.', 'SURVEY NO.', 'BARANGAY', 'CITY/MUN.', 'PROVINCE', 'LOT AREA (Sq.m.)', 'STATUS'])
         for r in unaffected_rows:
             w.writerow([
                 r.get('ID', ''),
@@ -930,6 +1205,18 @@ def write_parcellary_outputs(
                 r.get('Municipality', ''),
                 r.get('Province', ''),
                 r.get('PolyArea', 0.0),
+                'UNAFFECTED',
+            ])
+        for r in moved_to_unaff:
+            w.writerow([
+                r.get('ID', ''),
+                r.get('LotNumber', ''),
+                r.get('SurveyPlan', ''),
+                r.get('Barangay', ''),
+                r.get('Municipality', ''),
+                r.get('Province', ''),
+                r.get('LotArea', r.get('PolyArea', 0.0)),
+                str(r.get('SyncStatus', '') or 'NO_LONGER_AFFECTED'),
             ])
 
     qc_xlsx_path = f'{prefix}_QC_Remarks.xlsx'
@@ -944,6 +1231,7 @@ def write_parcellary_outputs(
             aff_r = int(r.get('AffRound', 0) or 0)
             rem_r = int(r.get('RemRound', 0) or 0)
             return {
+                'CORRIDOR': r.get('CorridorId') or 'Main',
                 'LOT NO.': r.get('LotNumber', ''),
                 'SURVEY NO.': r.get('SurveyPlan', ''),
                 'CLAIMANT': r.get('Claimant') or r.get('Owner', ''),
@@ -975,7 +1263,7 @@ def write_parcellary_outputs(
             for isl in diag.get('overlap_islands', [])
         ]
         empty_audit = [{
-            'LOT NO.': '', 'SURVEY NO.': '', 'CLAIMANT': '',
+            'CORRIDOR': '', 'LOT NO.': '', 'SURVEY NO.': '', 'CLAIMANT': '',
             'EXACT LOT AREA (Sq.m.)': '', 'EXACT AFFECTED AREA (Sq.m.)': '', 'EXACT REMAINING AREA (Sq.m.)': '',
             'ROUNDED TOTAL (Sq.m.)': '', 'ROUNDED AFFECTED (Sq.m.)': '', 'ROUNDED REMAINING (Sq.m.)': '',
             'PHANTOM DRIFT (Sq.m.)': '', 'SYNC STATUS': '', 'REMARKS': 'No records flagged.'
@@ -986,17 +1274,39 @@ def write_parcellary_outputs(
             pd.DataFrame(diag.get('phantom_affected') or [{'lot': 'None', 'true_total': '', 'true_affected': '', 'true_remaining': '', 'rounded': '', 'drift': ''}]).to_excel(writer, sheet_name='Phantom_Affected', index=False)
             pd.DataFrame(diag.get('overlapping_lots') or [{'lot_a': 'None', 'lot_b': '', 'overlap_sqm': ''}]).to_excel(writer, sheet_name='Overlapping_Lots', index=False)
             pd.DataFrame(island_rows or [{'OVERLAP COUNT': 0, 'OVERLAPPING LOTS': 'None', 'ISLAND AREA (Sq.m.)': '', 'CENTROID E': '', 'CENTROID N': ''}]).to_excel(writer, sheet_name='Overlap_Islands', index=False)
+            # Lock geometry/area audit columns and enable worksheet protection
+            from openpyxl.styles import Protection
+            editable_cols = {'CLAIMANT', 'REMARKS'}
+            for sname, ws in writer.sheets.items():
+                headers = {
+                    col_idx: str(ws.cell(row=1, column=col_idx).value or '').strip().upper()
+                    for col_idx in range(1, ws.max_column + 1)
+                }
+                allow_meta_edits = sname in ('All_Lots_Audit', 'Remarks_Lots')
+                for r_idx in range(1, ws.max_row + 1):
+                    for c_idx in range(1, ws.max_column + 1):
+                        is_editable = (
+                            allow_meta_edits
+                            and r_idx > 1
+                            and headers.get(c_idx, '') in editable_cols
+                        )
+                        ws.cell(row=r_idx, column=c_idx).protection = Protection(locked=(not is_editable))
+                ws.protection.sheet = True
+                ws.protection.enable()
     except Exception:
         qc_xlsx_path = ''
 
     road_json_path = ''
     if corridor_rings:
         road_json_path = f'{prefix}_ParcellaryRoad.json'
+        road_payload = {
+            'road_layer': road_layer or 'C-ROAD-ASSM',
+            'corridor_rings': corridor_rings,
+        }
+        if corridors:
+            road_payload['corridors'] = corridors
         with open(road_json_path, 'w', encoding='utf-8') as rf:
-            json.dump({
-                'road_layer': road_layer or 'C-ROAD-ASSM',
-                'corridor_rings': corridor_rings,
-            }, rf, indent=2)
+            json.dump(road_payload, rf, indent=2)
 
     return {
         'parcellary_db': parcellary_db_path,
@@ -1143,17 +1453,24 @@ def analyze_diagnostics(
     overlaps: List[Dict[str, Any]] = []
     polys: List[Tuple[int, str, Any]] = []
 
+    aff_sum_by_parent: Dict[Tuple[str, str, str, str], int] = {}
+    for _r in affected_rows:
+        _pk = _parent_lot_identity_key(_r)
+        aff_sum_by_parent[_pk] = aff_sum_by_parent.get(_pk, 0) + int(_r.get("AffRound", 0) or 0)
+    seen_poly_parents = set()
     for idx, r in enumerate(affected_rows):
         lot_label = f"{r.get('LotNumber', '')} ({r.get('SurveyPlan', '')})".strip()
+        pk = _parent_lot_identity_key(r)
         tot_true = float(r.get("LotArea", 0.0) or 0.0)
         aff_true = float(r.get("AffectedArea", 0.0) or 0.0)
         rem_true = float(r.get("RemainingArea", 0.0) or 0.0)
         tot_rnd = int(r.get("TotRound", 0) or 0)
         aff_rnd = int(r.get("AffRound", 0) or 0)
         rem_rnd = int(r.get("RemRound", 0) or 0)
+        comb_aff_rnd = aff_sum_by_parent.get(pk, aff_rnd)
 
         rem_exact_rnd = round_half_up(rem_true)
-        drift = max(abs((aff_rnd + rem_rnd) - tot_rnd), abs(rem_rnd - rem_exact_rnd))
+        drift = max(abs((comb_aff_rnd + rem_rnd) - tot_rnd), abs(rem_rnd - rem_exact_rnd))
         if drift >= 1 or (aff_rnd > 0 and aff_true < threshold_sqm):
             phantom.append({
                 "lot": lot_label,
@@ -1169,7 +1486,8 @@ def analyze_diagnostics(
             remarks_list.append({"lot": lot_label, "remarks": rem_str})
 
         ring = r.get("Ring") or []
-        if len(ring) >= 3:
+        if len(ring) >= 3 and pk not in seen_poly_parents:
+            seen_poly_parents.add(pk)
             p = make_valid(Polygon(ring)).buffer(0)
             if not p.is_empty and p.area > 1e-4:
                 polys.append((idx, lot_label, p))
@@ -1268,6 +1586,8 @@ def cli_main() -> None:
             float(req.get('min_piece_area', 0.10)),
             float(req.get('whole_lot_rem_tol', 0.50)),
             req.get('prev_corridor_rings'),
+            req.get('corridor_groups'),
+            req.get('alignment'),
         )
         payload = {
             'records': sort_records(sync_out['records'], sort_specs),
@@ -1298,18 +1618,21 @@ def cli_main() -> None:
     elif action == 'export_csv':
         aff = sort_records(req.get('affected_rows', []), sort_specs)
         unaff = sort_records(req.get('unaffected_rows', []), sort_specs)
-        paths = write_parcellary_outputs(req['db_path'], aff, unaff, req.get('output_dir'), req.get('corridor_rings'), req.get('road_layer', 'C-ROAD-ASSM'))
-        payload = {'outputs': paths}
+        paths = write_parcellary_outputs(req['db_path'], aff, unaff, req.get('output_dir'), req.get('corridor_rings'), req.get('road_layer', 'C-ROAD-ASSM'), req.get('corridors'))
+        diag_exp = analyze_diagnostics(aff, float(req.get('min_piece_area', 0.10)))
+        payload = {'affected': aff, 'unaffected': unaff, 'overlap_islands': diag_exp.get('overlap_islands', []), 'outputs': paths}
     else:
         res = compute_corridor_intersections(
             records,
             req.get('corridor_rings', []),
             float(req.get('min_piece_area', 0.10)),
             float(req.get('whole_lot_rem_tol', 0.50)),
+            req.get('alignment'),
+            float(req.get('candidate_buffer', 0.0) or 0.0),
         )
         sorted_aff = sort_records(res['affected'], sort_specs)
         sorted_unaff = sort_records(res['unaffected'], sort_specs)
-        paths = write_parcellary_outputs(req['db_path'], sorted_aff, sorted_unaff, req.get('output_dir'), req.get('corridor_rings'), req.get('road_layer', 'C-ROAD-ASSM')) if req.get('write_outputs', True) else {}
+        paths = write_parcellary_outputs(req['db_path'], sorted_aff, sorted_unaff, req.get('output_dir'), req.get('corridor_rings'), req.get('road_layer', 'C-ROAD-ASSM'), req.get('corridors')) if req.get('write_outputs', True) else {}
         diag_clip = analyze_diagnostics(sorted_aff, float(req.get('min_piece_area', 0.10)))
         payload = {'affected': sorted_aff, 'unaffected': sorted_unaff, 'overlap_islands': diag_clip.get('overlap_islands', []), 'outputs': paths}
 
@@ -1320,3 +1643,112 @@ def cli_main() -> None:
 if __name__ == '__main__':
     cli_main()
 
+# === MULTI_ISLAND_SPEC_V1_START ===
+def summarize_multi_island_lot(islands, existing_remark="", decimals=2):
+    """
+    Aggregate clipped encroachment islands belonging to a single parent lot.
+    - Sums exact unrounded island areas before rounding once.
+    - Sets min_start_sta to max_end_sta across all parts.
+    - Formats Remarks as: Multi-island (N parts): Part 1 Sta ...; Part 2 Sta ...
+      sorted by ascending Start Station.
+    """
+    if not islands:
+        raise ValueError("summarize_multi_island_lot requires at least one island")
+
+    def _get_start(item):
+        for k in ("start_sta", "start_station", "sta_start"):
+            if k in item and item[k] is not None:
+                return float(item[k])
+        return 0.0
+
+    def _get_end(item):
+        for k in ("end_sta", "end_station", "sta_end"):
+            if k in item and item[k] is not None:
+                return float(item[k])
+        return _get_start(item)
+
+    def _fmt_sta(item, num_key, text_key):
+        if text_key in item and str(item[text_key]).strip():
+            return str(item[text_key]).strip()
+        val = _get_start(item) if num_key == "start" else _get_end(item)
+        km = int(val // 1000)
+        rem = val - (km * 1000)
+        return f"{km}+{rem:06.2f}"
+
+    exact_total_area = sum(float(item.get("area", 0.0)) for item in islands)
+    rounded_total_area = round(exact_total_area, decimals)
+
+    ordered = sorted(islands, key=lambda x: (_get_start(x), _get_end(x)))
+    min_start = min(_get_start(x) for x in ordered)
+    max_end   = max(_get_end(x) for x in ordered)
+    min_start_txt = _fmt_sta(ordered[0], "start", "start_sta_text")
+    max_end_item  = max(ordered, key=lambda x: _get_end(x))
+    max_end_txt   = _fmt_sta(max_end_item, "end", "end_sta_text")
+
+    count = len(ordered)
+    if count > 1:
+        parts_str = "; ".join(
+            f"Part {idx} Sta {_fmt_sta(item, 'start', 'start_sta_text')}\u2013{_fmt_sta(item, 'end', 'end_sta_text')}"
+            for idx, item in enumerate(ordered, start=1)
+        )
+        multi_remark = f"Multi-island ({count} parts): {parts_str}"
+        remark = f"{multi_remark} | {existing_remark.strip()}" if existing_remark and existing_remark.strip() else multi_remark
+    else:
+        remark = existing_remark.strip() if existing_remark else ""
+
+    largest_island = max(islands, key=lambda x: float(x.get("area", 0.0)))
+
+    return {
+        "island_count": count,
+        "exact_total_area": exact_total_area,
+        "total_area": rounded_total_area,
+        "min_start_sta": min_start,
+        "max_end_sta": max_end,
+        "min_start_sta_text": min_start_txt,
+        "max_end_sta_text": max_end_txt,
+        "largest_island": largest_island,
+        "remarks": remark,
+    }
+
+
+def group_multi_island_records(records, lot_key_field="lot_key", decimals=2):
+    """
+    Groups per-island encroachment records sharing a non-empty lot_key into one
+    consolidated lot record while leaving single-island lots intact.
+    """
+    grouped = {}
+    order = []
+    for idx, rec in enumerate(records):
+        raw_key = str(rec.get(lot_key_field, "") or "").strip()
+        key = raw_key if raw_key else f"__single_{idx}"
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append(rec)
+
+    consolidated = []
+    for key in order:
+        bucket = grouped[key]
+        if len(bucket) == 1:
+            consolidated.append(bucket[0])
+            continue
+
+        base = dict(bucket[0])
+        summary = summarize_multi_island_lot(
+            bucket,
+            existing_remark=str(base.get("remarks", "") or ""),
+            decimals=decimals,
+        )
+        base["area"] = summary["total_area"]
+        base["exact_area"] = summary["exact_total_area"]
+        base["island_count"] = summary["island_count"]
+        base["start_sta"] = summary["min_start_sta"]
+        base["end_sta"] = summary["max_end_sta"]
+        base["start_sta_text"] = summary["min_start_sta_text"]
+        base["end_sta_text"] = summary["max_end_sta_text"]
+        base["remarks"] = summary["remarks"]
+        consolidated.append(base)
+
+    return consolidated
+# === MULTI_ISLAND_SPEC_V1_END ===
+# === PHASE3_MULTICORRIDOR_PATCHED ===
