@@ -1492,8 +1492,9 @@ def analyze_diagnostics(
             if not p.is_empty and p.area > 1e-4:
                 polys.append((idx, lot_label, p))
 
-    overlap_tol = max(1e-2, float(threshold_sqm or 0.10))
-    island_min_area = min(1e-4, overlap_tol)
+    overlap_min_area = 0.05
+    overlap_tol = overlap_min_area
+    island_min_area = overlap_min_area
     involved_indices = set()
     for i in range(len(polys)):
         idx1, n1, p1 = polys[i]
